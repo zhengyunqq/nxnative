@@ -1,0 +1,36 @@
+# Ooe 1.0.0 (Switch base v0). Unity 6000.3.20f1 IL2CPP, FMOD, Nintendo SDK 22.2.5, NVN.
+
+# ---- Identity ----
+title_id	0100BA20291FC000
+program_id	0100BA20291FC000
+
+# ---- App ----
+name	Ooe
+ipa	Ooe.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v0	1.0.0	main=6218e250ac7df2d4c7f0900a7d8c8939	subsdk0=bd9af3397f38608dba3f01510fd206e8	sdk=b33804825108340e4cad9d080a636a3f
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+# subsdk0 is NintendoSDK_movie; Plugins/libunas.nro is registered by .nrr and loaded via nn::ro.
+modules	main subsdk0 sdk
+romfs_marker	Data/StreamingAssets/adv.hpb
+zip_store	.assets:.dat:.hdlg:.heslnk:.hpb:.mp4:.ress:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MiB of system resource. Unity 6 reserves its own address regions.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+
+# ---- Shader split ----
+shader_groups	/Data/=data /.nrr/=nrr /Plugins/=plugins
+shader_note	Ooe shaders
+
+# The game sets NVN near = 0. Build offline pipeline bases for that mode.
+depth_mode	zero

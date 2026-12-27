@@ -68,6 +68,7 @@
 #   · APF (Vector Unit, Beach Buggy Racing 2: Island Adventure): whole GLSLC outputs in the VuShaderAsset entries (LZ4 blocks) of Assets.apf, see apf_entries and apf_shaders
 #   · Falcom .pkg / .pka (Trails into Reverie): headerless .pkg tables (LZ4 block or zstd entries) and deduplicated .pka archives (0x7ff7cf0d) holding BNSH or Phyre RYHP GLSLC effects, see falcom_pkg, falcom_pka_jobs
 #   · Shift / Marvelous .pkh / .pk (GOD EATER 3): big-endian PKH\0 index paired with a .pk blob of zlib-compressed or stored entries holding KPKy containers of BNSH shaders, see shift_pkh_jobs
+#   · Hunex / Dramatic Create .hph / .hpb (Ooe): little-endian HPAC index paired with a .hpb blob of aligned entries holding UnityFS asset bundles, see hpac_jobs
 #   · NXSD (TETRIS THE GRAND MASTER 4): descriptor-referenced NVN control sections and code areas, one stage per entry; see nxsd_shaders
 #   · HBH1 (Level-5): a single NVN stage in an NXGL block, inside CRI CPK archives or loose; see hbh1_shader
 #   · NNDXDHSC (Level-5): a single NVN or NVN2 stage (.vsb/.fsb/.gsb/.esb/.csb) with 0x80-byte header, inside CRI CPK archives or loose; see nndxdhsc_shader
@@ -3218,6 +3219,73 @@ def shift_pkh_jobs(files, heads, parts=64):
         for i in range(0, len(entries), step):
             jobs.append((pk_path, pk_rel, (SHIFT_PKH, tuple(entries[i:i + step]))))
     return jobs, consumed
+
+HUNEX_HPAC = b'HPAC'   # Hunex / Dramatic Create little-endian pack index ('.hph' paired with '.hpb'; Ooe)
+
+def hpac_index(hph_path, hpb_path, label):
+    """Hunex / Dramatic Create '.hph' + '.hpb' HPAC archive (Ooe 0100BA20291FC000: data.hpb holds UnityFS font and UI bundles with TextMeshPro/Distance Field and transition shaders).
+    Layout of .hph: little-endian magic 'HPAC', u32 version, u32 count, u32 hph_size, u32 strtab_off, padded to 0x20, then count × 32-byte {u64 offset, u32 name_hash, u32 stored_size, u32 payload_size, u32 hash1, u32 hash2, u32 reserved}, followed by null-terminated entry names at strtab_off."""
+    with open(hph_path, 'rb') as f:
+        hph = f.read()
+    if len(hph) < 0x20: red(f'{label}: HPAC index is shorter than its header ({len(hph)} bytes)')
+    magic, _ver, count, total, str_off = struct.unpack_from('<4sIIII', hph, 0)
+    if magic != HUNEX_HPAC: red(f'{label}: HPAC header magic {magic.hex()}, expected {HUNEX_HPAC.hex()}')
+    need = 0x20 + count * 32
+    if total != len(hph): red(f'{label}: HPAC index size {len(hph)} does not match header size {total}')
+    if str_off < need or str_off > len(hph): red(f'{label}: HPAC string table offset {str_off:#x} invalid for {count} entries ({len(hph):#x} bytes)')
+    names = hph[str_off:].split(b'\0')
+    hpb_size = os.path.getsize(hpb_path)
+    entries = []
+    for i in range(count):
+        off, _h1, sz = struct.unpack_from('<QII', hph, 0x20 + i * 32)
+        if not sz: continue
+        if off > hpb_size or sz > hpb_size - off:
+            red(f'{label}: HPAC entry {i} ({sz:#x} bytes at {off:#x}) lies outside .hpb ({hpb_size:#x} bytes)')
+        if sz < 8: continue
+        name = names[i].decode('utf-8', 'replace') if i < len(names) and names[i] else f'entry{i}'
+        entries.append((name, off, sz))
+    return entries
+
+def hpac_jobs(files, heads, parts=64):
+    """Shard Hunex .hph / .hpb archive entries across pool workers so embedded UnityFS bundles are scanned in parallel."""
+    by_path = dict(files)
+    found, consumed, errors = [], set(), []
+    for p, r in files:
+        if heads.get(p, b'')[:4] != HUNEX_HPAC or not p.lower().endswith('.hph'): continue
+        hpb_path = p[:-1] + ('B' if p[-1] == 'H' else 'b')
+        if hpb_path not in by_path: continue
+        hpb_rel = by_path[hpb_path]
+        consumed.add(p); consumed.add(hpb_path)
+        try: entries = hpac_index(p, hpb_path, '/' + r)
+        except (SystemExit, ValueError, OSError, struct.error) as e:
+            errors.append((hpb_path, hpb_rel, (HUNEX_HPAC, None, unreadable_why(e, r)))); continue
+        found.append((hpb_path, hpb_rel, entries))
+    total = sum(len(es) for _, _, es in found)
+    jobs, step = errors, max(total // parts, 1)
+    for hpb_path, hpb_rel, entries in found:
+        for i in range(0, len(entries), step):
+            jobs.append((hpb_path, hpb_rel, (HUNEX_HPAC, tuple(entries[i:i + step]))))
+    return jobs, consumed
+
+def hpac_shaders(path, rel, entries, out, trees):
+    """Read and scan one shard of Hunex .hpb entries for embedded UnityFS shader bundles."""
+    import unityfs
+    pairs, deferred = set(), []
+    with open(path, 'rb') as f:
+        for name, off, sz in entries:
+            f.seek(off)
+            head = f.read(8)
+            if head != unityfs.UNITYFS: continue
+            f.seek(off)
+            blob = f.read(sz)
+            if len(blob) != sz: red(f'/{rel}#{name}: short read ({len(blob):#x} of {sz:#x} bytes)')
+            member = []
+            try: pairs |= unity_shaders(blob, f'/{rel}#{name}', member, trees)
+            except unityfs.NoTree:
+                deferred.append((name, off, sz))
+                continue
+            out.extend(member)
+    return pairs, deferred
 
 def shift_pkh_shaders(path, rel, entries, out):
     """Read and scan one shard of Shift / Marvelous .pk entries, peeking compressed headers to skip textures, audio and text."""
@@ -7916,6 +7984,11 @@ def scan_file_in(args):
         if args[2][1] is None: red(args[2][2])
         shift_pkh_shaders(path, rel, args[2][1], found)
         return rel, uniq_keys(found), var_pairs(found), trees
+    if len(args) > 2 and args[2][0] == HUNEX_HPAC:
+        if args[2][1] is None: red(args[2][2])
+        pairs, deferred = hpac_shaders(path, rel, args[2][1], found, trees if not TREES else dict(TREES))
+        extra = DeferredUnity((path, rel, (HUNEX_HPAC, tuple(deferred))), trees) if deferred else trees
+        return rel, uniq_keys(found), var_pairs(found) | {(a, b, 'cover') for a, b in pairs}, extra
     if len(args) > 2 and args[2][0] == KIT:   # a range of a KIT archive's members (kit_jobs)
         import kit
         for e in args[2][1]:
@@ -8162,6 +8235,13 @@ def scan_file_in(args):
         pk_path = path[:-1]
         shift_pkh_shaders(pk_path, rel[:-1], shift_pkh_index(path, pk_path, '/' + rel), found)
         return rel, uniq_keys(found), var_pairs(found), trees
+    if head[:4] == HUNEX_HPAC and path.lower().endswith('.hph'):
+        hpb_path = path[:-1] + ('B' if path[-1] == 'H' else 'b')
+        if os.path.exists(hpb_path):
+            hpb_rel = rel[:-1] + ('B' if rel[-1] == 'H' else 'b')
+            pairs, deferred = hpac_shaders(hpb_path, hpb_rel, hpac_index(path, hpb_path, '/' + rel), found, trees if not TREES else dict(TREES))
+            extra = DeferredUnity((hpb_path, hpb_rel, (HUNEX_HPAC, tuple(deferred))), trees) if deferred else trees
+            return rel, uniq_keys(found), var_pairs(found) | {(a, b, 'cover') for a, b in pairs}, extra
     if len(head) >= 8 and head[:4] == b'\0\0\0\0' and (n := struct.unpack_from('<I', head, 4)[0]):
         size = os.path.getsize(path)
         table_end = 8 + 0x50 * n
@@ -8997,12 +9077,13 @@ def plan_jobs(files, heads, romfs_v, main_v):
     sd_jobs, sdfs = snowdrop_sdf_jobs(files, heads)   # Snowdrop v43+ WEST .sdftoc archives (Star Wars Outlaws), indexed .mcache shader records (stored or Oodle)
     pk_jobs, pkas = falcom_pka_jobs(starting(FALCOM_PKA))   # PH3/Falcom deduplicated .pka archives (Trails into Reverie)
     sp_jobs, spkhs = shift_pkh_jobs(files, heads)   # Shift / Marvelous .pkh / .pk archives (GOD EATER 3)
+    hp_jobs, hpacs = hpac_jobs(files, heads)   # Hunex / Dramatic Create .hph / .hpb HPAC archives (Ooe: embedded UnityFS font/UI shader bundles)
     ba_jobs, ba_paths = bigant_blobset_jobs(files, heads)   # Big Ant Studios data-0.blobset.nx (Cricket 24): schedules shaders.blob and skips hashed non-shader assets
     bn_jobs, bn_paths = bns_dat_jobs(files, main_v)   # Bandai Namco sector-aligned .DAT archives (GO VACATION: DISC.DAT, RIZ/RIZ.DAT, SHD/SHD.DAT)
     mt_jobs, mt_paths = metaltech_mt_jobs(files)   # Metalhead PhyreEngine .mt / .mt.index raw-deflate archives (Super Mega Baseball 3)
     id_jobs, id_paths = idrk_jobs(files, heads)   # large Koei Tecmo IDRK / PDRK archives (Wo Long's 6.13 GB 0x38f972af.fdata) split at entry boundaries
-    big += id_jobs + bn_jobs + ba_jobs + mt_jobs + vc_work + ea_work + diesel_work + pak_jobs + tr_jobs + ue_jobs + bd_jobs + arc_jobs + pz_jobs + ck_jobs + mv_jobs + d3_jobs + ca_jobs + cr_jobs + zp_jobs + ah_jobs + fb_jobs + fg_jobs + pd_jobs + rp_jobs + ls_jobs + kt_jobs + tt_jobs + dn_jobs + sd_jobs + pk_jobs + sp_jobs + idcl_jobs(idcl_files)
-    files = [(p, r) for p, r in files if not linkdata_jobs(p, r) and p not in id_paths and p not in bn_paths and p not in ba_paths and p not in mt_paths and p not in paks and p not in trp and p not in uep and p not in bdts and p not in arcs and p not in pkzs and p not in cpks and p not in mvgls and p not in d3s and p not in cascs and p not in cras and p not in zips and p not in arhs and p not in fbs and p not in forges and p not in pdats and p not in rpfs and p not in lsps and p not in kits and p not in ttdats and p not in datnxs and p not in ea_paths and p not in sdfs and p not in pkas and p not in spkhs]
+    big += id_jobs + bn_jobs + ba_jobs + mt_jobs + vc_work + ea_work + diesel_work + pak_jobs + tr_jobs + ue_jobs + bd_jobs + arc_jobs + pz_jobs + ck_jobs + mv_jobs + d3_jobs + ca_jobs + cr_jobs + zp_jobs + ah_jobs + fb_jobs + fg_jobs + pd_jobs + rp_jobs + ls_jobs + kt_jobs + tt_jobs + dn_jobs + sd_jobs + pk_jobs + sp_jobs + hp_jobs + idcl_jobs(idcl_files)
+    files = [(p, r) for p, r in files if not linkdata_jobs(p, r) and p not in id_paths and p not in bn_paths and p not in ba_paths and p not in mt_paths and p not in paks and p not in trp and p not in uep and p not in bdts and p not in arcs and p not in pkzs and p not in cpks and p not in mvgls and p not in d3s and p not in cascs and p not in cras and p not in zips and p not in arhs and p not in fbs and p not in forges and p not in pdats and p not in rpfs and p not in lsps and p not in kits and p not in ttdats and p not in datnxs and p not in ea_paths and p not in sdfs and p not in pkas and p not in spkhs and p not in hpacs]
     return big, files
 
 
